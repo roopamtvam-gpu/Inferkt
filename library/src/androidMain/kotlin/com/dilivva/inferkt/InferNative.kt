@@ -26,3 +26,6 @@ external fun getModelDetails(path: String): ModelDetails
 external fun cancelGeneration(inferencePtr: Long)
 
 external fun cleanUp(inferencePtr: Long)
+
+// Global runtime options
+external fun setGlobalThinkingMode(enabled: Boolean)

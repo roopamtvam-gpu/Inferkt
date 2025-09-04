@@ -27,7 +27,8 @@ import androidx.compose.runtime.MutableState
 data class ChatMessage(
     val message: MutableState<String>,
     val type: Type,
-    val id: String
+    val id: String,
+    val isThinking: Boolean = false
 ){
     enum class Type{
         User, Bot

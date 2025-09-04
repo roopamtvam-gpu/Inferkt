@@ -162,6 +162,8 @@ void Inference::completion(
 
     generation_cancelled = false;
     common_batch_clear(batch);
+    // Ensure we don't carry over previous-turn KV cache into this completion
+    llama_kv_self_clear(ctx);
 
     // evaluate the initial prompt
     for (auto i = 0; i < tokens.size(); i++) {
@@ -176,6 +178,23 @@ void Inference::completion(
         callback("", DECODE_ERROR, user_data);
     }
 
+    // Stop sequences common across chat templates
+    const char *stops[] = {
+        "<|im_end|>",
+        "<|eot_id|>",
+        "<|eom_id|>",
+        "<end_of_turn>",
+        "<|endoftext|>",
+        "<|end|>",
+        "<start_of_turn>user",
+        "<|im_start|>user"
+    };
+    const size_t n_stops = sizeof(stops) / sizeof(stops[0]);
+    size_t max_stop_len = 0;
+    for (size_t i = 0; i < n_stops; ++i) { size_t l = strlen(stops[i]); if (l > max_stop_len) max_stop_len = l; }
+    std::string stream_buf;
+    stream_buf.reserve(2048);
+
     // Generate response tokens
     for (size_t i = batch.n_tokens; i <= max_tokens; ++i) {
         if (generation_cancelled){
@@ -189,9 +208,32 @@ void Inference::completion(
             callback("", END_OF_GENERATION, user_data);
             break;
         }
-        // Decode the token
-        auto generated = common_token_to_piece(ctx, new_token_id);
-        callback(generated.c_str(), GENERATING, user_data);
+        // Decode the token and check stop sequences (do not render specials)
+        auto generated = common_token_to_piece(ctx, new_token_id, false);
+        if (!generated.empty()) {
+            stream_buf.append(generated);
+            size_t stop_pos = std::string::npos;
+            for (size_t j = 0; j < n_stops; ++j) {
+                size_t p = stream_buf.find(stops[j]);
+                if (p != std::string::npos && (stop_pos == std::string::npos || p < stop_pos)) stop_pos = p;
+            }
+            if (stop_pos != std::string::npos) {
+                if (stop_pos > 0) {
+                    std::string to_emit = stream_buf.substr(0, stop_pos);
+                    if (!to_emit.empty()) callback(to_emit.c_str(), GENERATING, user_data);
+                }
+                callback("", END_OF_GENERATION, user_data);
+                break;
+            }
+            if (stream_buf.size() > max_stop_len) {
+                size_t safe = stream_buf.size() - max_stop_len;
+                if (safe > 0) {
+                    std::string to_emit = stream_buf.substr(0, safe);
+                    callback(to_emit.c_str(), GENERATING, user_data);
+                    stream_buf.erase(0, safe);
+                }
+            }
+        }
 
         // Prepare batch for next token
         common_batch_clear(batch);
@@ -213,6 +255,7 @@ void Inference::chat(
     callback("", LOADING, user_data);
     generation_cancelled = false;
     const char * tmpl = llama_model_chat_template(model, nullptr);
+    // Use the model's chat template and do not force-add a custom system message
     messages.push_back({"user", strdup(prompt.c_str())});
 
     int new_len = llama_chat_apply_template(tmpl, messages.data(), messages.size(), true, formatted.data(), formatted.size());
@@ -231,6 +274,22 @@ void Inference::chat(
     auto generate = [&](const std::string & prompt) {
 
         std::string response;
+        // Stop sequences common across chat templates
+        const char *stops[] = {
+            "<|im_end|>",
+            "<|eot_id|>",
+            "<|eom_id|>",
+            "<end_of_turn>",
+            "<|endoftext|>",
+            "<|end|>",
+            "<start_of_turn>user",
+            "<|im_start|>user"
+        };
+        const size_t n_stops = sizeof(stops) / sizeof(stops[0]);
+        size_t max_stop_len = 0;
+        for (size_t i = 0; i < n_stops; ++i) { size_t l = strlen(stops[i]); if (l > max_stop_len) max_stop_len = l; }
+        std::string stream_buf;
+        stream_buf.reserve(2048);
 
         const bool is_first = llama_kv_self_used_cells(ctx) == 0;
 
@@ -276,17 +335,43 @@ void Inference::chat(
                 break;
             }
 
-            // convert the token to a string, print it and add it to the response
+            // convert the token to a string, print it and add it to the response; do not render specials
             char buf[256];
-            int n = llama_token_to_piece(vocab, new_token_id, buf, sizeof(buf), 0, true);
+            int n = llama_token_to_piece(vocab, new_token_id, buf, sizeof(buf), 0, false);
             if (n < 0) {
                 callback("", DECODE_ERROR, user_data);
                 break;
             }
             std::string piece(buf, n);
-            callback(piece.c_str(), GENERATING, user_data);
+            // append piece to stream buffer and check for stop sequences
+            stream_buf.append(piece);
+            size_t stop_pos = std::string::npos;
+            for (size_t j = 0; j < n_stops; ++j) {
+                size_t p = stream_buf.find(stops[j]);
+                if (p != std::string::npos && (stop_pos == std::string::npos || p < stop_pos)) stop_pos = p;
+            }
+            if (stop_pos != std::string::npos) {
+                if (stop_pos > 0) {
+                    std::string to_emit = stream_buf.substr(0, stop_pos);
+                    if (!to_emit.empty()) {
+                        callback(to_emit.c_str(), GENERATING, user_data);
+                        response += to_emit;
+                    }
+                }
+                callback("", END_OF_GENERATION, user_data);
+                break;
+            }
+            // flush safe portion
+            if (stream_buf.size() > max_stop_len) {
+                size_t safe = stream_buf.size() - max_stop_len;
+                if (safe > 0) {
+                    std::string to_emit = stream_buf.substr(0, safe);
+                    callback(to_emit.c_str(), GENERATING, user_data);
+                    response += to_emit;
+                    stream_buf.erase(0, safe);
+                }
+            }
             count++;
-            response += piece;
 
             if (count >= max_tokens && max_tokens > 0) {
                 callback("", END_OF_GENERATION, user_data);
@@ -297,6 +382,11 @@ void Inference::chat(
             batch = llama_batch_get_one(&new_token_id, 1);
         }
 
+        // flush remaining buffer (no stops detected)
+        if (!stream_buf.empty()) {
+            callback(stream_buf.c_str(), GENERATING, user_data);
+            response += stream_buf;
+        }
         return response;
     };
 
